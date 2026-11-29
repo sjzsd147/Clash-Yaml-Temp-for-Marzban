@@ -1,32 +1,46 @@
 # ====================================================================
-#  Clash 全面分流模板 for Marzban
-#  规则源: blackmatrix7/ios_rule_script (jsdelivr CDN)
-#  更新: 规则集每 12 小时自动拉取
+#  Clash (Mihomo / Clash.Meta) 全面分流模板 for Marzban
+#  规则源: blackmatrix7/ios_rule_script (fastly.jsdelivr.net CDN)
+#  更新: 规则集每 12 小时自动拉取，Geo 数据库每 24 小时自动更新
+#  内核要求: Mihomo (Clash.Meta) v1.18+
 # ====================================================================
 
 # ================= 基础配置 =================
 port: 7890
 socks-port: 7891
 mixed-port: 7897
-allow-lan: true
+# 默认关闭局域网共享，防止校园网/公共 Wi-Fi 下代理端口被未授权访问
+# 如需局域网共享，请改为 true 并同时配置 authentication 鉴权
+allow-lan: false
 mode: rule
 log-level: info
 ipv6: true
+# 如需对外暴露控制器，请修改监听地址并设置 secret
 external-controller: '127.0.0.1:9090'
 find-process-mode: strict
 unified-delay: true
 tcp-concurrent: true
+
+# ================= Geo 数据库 =================
 geodata-mode: true
+geo-auto-update: true
+geo-update-interval: 24
+geox-url:
+  geoip: "https://fastly.jsdelivr.net/gh/MetaCubeX/meta-rules-dat@release/geoip.dat"
+  geosite: "https://fastly.jsdelivr.net/gh/MetaCubeX/meta-rules-dat@release/geosite.dat"
+  mmdb: "https://fastly.jsdelivr.net/gh/MetaCubeX/meta-rules-dat@release/country.mmdb"
+  asn: "https://fastly.jsdelivr.net/gh/MetaCubeX/meta-rules-dat@release/GeoLite2-ASN.mmdb"
 
 # ================= DNS =================
 dns:
   enable: true
-  listen: 0.0.0.0:1053
+  # 仅监听本地回环，避免向局域网暴露 DNS 服务
+  listen: 127.0.0.1:1053
   ipv6: true
   use-hosts: true
   use-system-hosts: true
 
-  # 引导 DNS：纯 IP，用于解析 DoH 域名本身
+  # 引导 DNS：纯 IP，用于基础解析与加密 DNS 引导
   default-nameserver:
     - 223.5.5.5
     - 119.29.29.29
@@ -42,8 +56,7 @@ dns:
     # 腾讯登录
     - 'localhost.ptlogin2.qq.com'
     - 'localhost.sec.qq.com'
-    # 网络连通性检测
-    - 'connectivitycheck.gstatic.com'
+    # Windows 网络连通性检测（直连域名）
     - '*.msftconnecttest.com'
     - '*.msftncsi.com'
     # NTP 时间同步
@@ -64,25 +77,56 @@ dns:
     - '*.battlenet.com.cn'
     - '*.blzstatic.cn'
     - '*.battle.net'
-    - 'stun.l.google.com'
 
-  # 节点域名专用 DNS
+  # 节点域名专用 DNS（纯国内公共 DNS，防止循环解析与校园网 DNS 污染）
   proxy-server-nameserver:
-    - system
     - 223.5.5.5
     - 119.29.29.29
 
-  # 主 DNS：优先使用系统默认 DNS（直连域名）
+  # 内网/校园网域名仍优先走系统 DNS，保障局域网与校内域名可达
+  nameserver-policy:
+    'geosite:private':
+      - system
+      - 223.5.5.5
+    '+.edu.cn':
+      - system
+      - 223.5.5.5
+
+  # 主 DNS：国内公共 DNS（用于直连域名解析）
   nameserver:
-    - system
     - 223.5.5.5
     - 119.29.29.29
 
+  # 回退 DNS：经代理节点走纯 IP DoH，防止未收录海外域名在末尾 GEOIP,CN 阶段被污染
+  fallback:
+    - "https://1.1.1.1/dns-query#🚀 节点选择"
+    - "https://8.8.8.8/dns-query#🚀 节点选择"
+  fallback-filter:
+    geoip: true
+    geoip-code: CN
+    ipcidr:
+      - 0.0.0.0/8
+      - 127.0.0.0/8
+      - 240.0.0.0/4
+      - "::/128"
 
 # ================= 节点列表 =================
-# 完美解决 IPv6 括号与 UUID 报错
+# 仅剥离 IPv6 server 字段的方括号，避免误伤含 [ ] 的节点名称；同时兼容 0 节点空列表
 proxies:
-{{ conf.proxies | yaml | replace("'[", "'") | replace("]'", "'") }}
+{%- if conf.proxies %}
+{%- set fixed_proxies = [] %}
+{%- for p in conf.proxies %}
+{%- set s = p.get('server', '') %}
+{%- if s is string and s.startswith('[') and s.endswith(']') %}
+{%- set _ = fixed_proxies.append(dict(p, server=s[1:-1])) %}
+{%- else %}
+{%- set _ = fixed_proxies.append(p) %}
+{%- endif %}
+{%- endfor %}
+{{ fixed_proxies | yaml }}
+{%- else %}
+  []
+{%- endif %}
 
 # ================= 策略组 =================
 proxy-groups:
@@ -91,15 +135,22 @@ proxy-groups:
     proxies:
       - "♻️ 自动测速"
       - "🎯 全局直连"
+{% if proxy_remarks %}
       {{ proxy_remarks | yaml | indent(6) }}
+{% endif %}
 
   - name: "♻️ 自动测速"
     type: url-test
     url: "http://www.gstatic.com/generate_204"
     interval: 300
     tolerance: 50
+    lazy: true
     proxies:
+{% if proxy_remarks %}
       {{ proxy_remarks | yaml | indent(6) }}
+{% else %}
+      - DIRECT
+{% endif %}
 
   - name: "🎯 全局直连"
     type: select
@@ -116,88 +167,125 @@ proxy-groups:
     type: select
     proxies:
       - "🚀 节点选择"
+{% if proxy_remarks %}
       {{ proxy_remarks | yaml | indent(6) }}
+{% endif %}
 
   - name: "📹 YouTube"
     type: select
     proxies:
       - "🚀 节点选择"
+{% if proxy_remarks %}
       {{ proxy_remarks | yaml | indent(6) }}
+{% endif %}
 
   - name: "🔍 Google"
     type: select
     proxies:
       - "🚀 节点选择"
+{% if proxy_remarks %}
       {{ proxy_remarks | yaml | indent(6) }}
+{% endif %}
 
   - name: "✈️ Telegram"
     type: select
     proxies:
       - "🚀 节点选择"
+{% if proxy_remarks %}
       {{ proxy_remarks | yaml | indent(6) }}
+{% endif %}
 
   - name: "🎬 国际媒体"
     type: select
     proxies:
       - "🚀 节点选择"
+{% if proxy_remarks %}
       {{ proxy_remarks | yaml | indent(6) }}
+{% endif %}
+
+  - name: "🍿 Emby"
+    type: select
+    proxies:
+      - "🚀 节点选择"
+      - "🎯 全局直连"
+{% if proxy_remarks %}
+      {{ proxy_remarks | yaml | indent(6) }}
+{% endif %}
 
   - name: "📺 哔哩哔哩"
     type: select
     proxies:
       - "🎯 全局直连"
       - "🚀 节点选择"
+{% if proxy_remarks %}
       {{ proxy_remarks | yaml | indent(6) }}
+{% endif %}
 
   - name: "🍎 苹果媒体"
     type: select
     proxies:
       - "🚀 节点选择"
       - "🎯 全局直连"
+{% if proxy_remarks %}
       {{ proxy_remarks | yaml | indent(6) }}
+{% endif %}
 
   - name: "🍎 苹果服务"
     type: select
     proxies:
       - "🎯 全局直连"
       - "🚀 节点选择"
+{% if proxy_remarks %}
       {{ proxy_remarks | yaml | indent(6) }}
+{% endif %}
 
   - name: "Ⓜ️ 微软服务"
     type: select
     proxies:
       - "🎯 全局直连"
       - "🚀 节点选择"
+{% if proxy_remarks %}
       {{ proxy_remarks | yaml | indent(6) }}
+{% endif %}
 
   - name: "🎮 游戏平台"
     type: select
     proxies:
       - "🎯 全局直连"
       - "🚀 节点选择"
+{% if proxy_remarks %}
       {{ proxy_remarks | yaml | indent(6) }}
+{% endif %}
 
   - name: "🛠️ 开发者工具"
     type: select
     proxies:
       - "🚀 节点选择"
       - "🎯 全局直连"
+{% if proxy_remarks %}
       {{ proxy_remarks | yaml | indent(6) }}
+{% endif %}
 
   - name: "💰 金融服务"
     type: select
     proxies:
       - "🚀 节点选择"
+{% if proxy_remarks %}
       {{ proxy_remarks | yaml | indent(6) }}
+{% endif %}
 
   - name: "🐟 漏网之鱼"
     type: select
     proxies:
       - "🚀 节点选择"
       - "🎯 全局直连"
+{% if proxy_remarks %}
       {{ proxy_remarks | yaml | indent(6) }}
+{% endif %}
 
 # ================= 规则集 =================
+# 所有规则集均托管于 fastly.jsdelivr.net，统一经由 "🚀 节点选择" 拉取更新，避免本地 CDN 限速/阻断
+# 超大规则集 (AdvertisingLite / Privacy / Global / ChinaMax) 使用 behavior: domain 以大幅降低内存占用并提速
 rule-providers:
   # ---------- 基础设施 ----------
   Lan:
@@ -206,44 +294,49 @@ rule-providers:
     url: "https://fastly.jsdelivr.net/gh/blackmatrix7/ios_rule_script@master/rule/Clash/Lan/Lan.yaml"
     path: ./ruleset/lan.yaml
     interval: 43200
+    proxy: "🚀 节点选择"
   NTPService:
     type: http
     behavior: classical
     url: "https://fastly.jsdelivr.net/gh/blackmatrix7/ios_rule_script@master/rule/Clash/NTPService/NTPService.yaml"
     path: ./ruleset/ntpservice.yaml
     interval: 43200
+    proxy: "🚀 节点选择"
   STUN:
     type: http
     behavior: classical
     url: "https://fastly.jsdelivr.net/gh/blackmatrix7/ios_rule_script@master/rule/Clash/STUN/STUN.yaml"
     path: ./ruleset/stun.yaml
     interval: 43200
+    proxy: "🚀 节点选择"
   Download:
     type: http
     behavior: classical
     url: "https://fastly.jsdelivr.net/gh/blackmatrix7/ios_rule_script@master/rule/Clash/Download/Download.yaml"
     path: ./ruleset/download.yaml
     interval: 43200
+    proxy: "🚀 节点选择"
   PrivateTracker:
     type: http
     behavior: classical
     url: "https://fastly.jsdelivr.net/gh/blackmatrix7/ios_rule_script@master/rule/Clash/PrivateTracker/PrivateTracker.yaml"
     path: ./ruleset/privatetracker.yaml
     interval: 43200
+    proxy: "🚀 节点选择"
 
   # ---------- 广告/隐私/劫持 ----------
   AdvertisingLite:
     type: http
-    behavior: classical
-    url: "https://fastly.jsdelivr.net/gh/blackmatrix7/ios_rule_script@master/rule/Clash/AdvertisingLite/AdvertisingLite_Classical.yaml"
-    path: ./ruleset/advertisinglite.yaml
+    behavior: domain
+    url: "https://fastly.jsdelivr.net/gh/blackmatrix7/ios_rule_script@master/rule/Clash/AdvertisingLite/AdvertisingLite_Domain.yaml"
+    path: ./ruleset/advertisinglite_domain.yaml
     interval: 43200
     proxy: "🚀 节点选择"
   Privacy:
     type: http
-    behavior: classical
-    url: "https://fastly.jsdelivr.net/gh/blackmatrix7/ios_rule_script@master/rule/Clash/Privacy/Privacy_Classical.yaml"
-    path: ./ruleset/privacy.yaml
+    behavior: domain
+    url: "https://fastly.jsdelivr.net/gh/blackmatrix7/ios_rule_script@master/rule/Clash/Privacy/Privacy_Domain.yaml"
+    path: ./ruleset/privacy_domain.yaml
     interval: 43200
     proxy: "🚀 节点选择"
   Hijacking:
@@ -252,12 +345,14 @@ rule-providers:
     url: "https://fastly.jsdelivr.net/gh/blackmatrix7/ios_rule_script@master/rule/Clash/Hijacking/Hijacking.yaml"
     path: ./ruleset/hijacking.yaml
     interval: 43200
+    proxy: "🚀 节点选择"
   BlockHttpDNS:
     type: http
     behavior: classical
     url: "https://fastly.jsdelivr.net/gh/blackmatrix7/ios_rule_script@master/rule/Clash/BlockHttpDNS/BlockHttpDNS.yaml"
     path: ./ruleset/blockhttpdns.yaml
     interval: 43200
+    proxy: "🚀 节点选择"
 
   # ---------- AI 服务 ----------
   OpenAI:
@@ -281,21 +376,6 @@ rule-providers:
     path: ./ruleset/gemini.yaml
     interval: 43200
     proxy: "🚀 节点选择"
-  Copilot:
-    type: http
-    behavior: classical
-    url: "https://fastly.jsdelivr.net/gh/blackmatrix7/ios_rule_script@master/rule/Clash/Copilot/Copilot.yaml"
-    path: ./ruleset/copilot.yaml
-    interval: 43200
-    proxy: "🚀 节点选择"
-  Anthropic:
-    type: http
-    behavior: classical
-    url: "https://fastly.jsdelivr.net/gh/blackmatrix7/ios_rule_script@master/rule/Clash/Anthropic/Anthropic.yaml"
-    path: ./ruleset/anthropic.yaml
-    interval: 43200
-    proxy: "🚀 节点选择"
-
 
   # ---------- 流媒体 ----------
   YouTube:
@@ -303,13 +383,6 @@ rule-providers:
     behavior: classical
     url: "https://fastly.jsdelivr.net/gh/blackmatrix7/ios_rule_script@master/rule/Clash/YouTube/YouTube.yaml"
     path: ./ruleset/youtube.yaml
-    interval: 43200
-    proxy: "🚀 节点选择"
-  YouTubeMusic:
-    type: http
-    behavior: classical
-    url: "https://fastly.jsdelivr.net/gh/blackmatrix7/ios_rule_script@master/rule/Clash/YouTubeMusic/YouTubeMusic.yaml"
-    path: ./ruleset/youtubemusic.yaml
     interval: 43200
     proxy: "🚀 节点选择"
   Netflix:
@@ -353,24 +426,28 @@ rule-providers:
     url: "https://fastly.jsdelivr.net/gh/blackmatrix7/ios_rule_script@master/rule/Clash/BiliBili/BiliBili.yaml"
     path: ./ruleset/bilibili.yaml
     interval: 43200
+    proxy: "🚀 节点选择"
   BiliBiliIntl:
     type: http
     behavior: classical
     url: "https://fastly.jsdelivr.net/gh/blackmatrix7/ios_rule_script@master/rule/Clash/BiliBiliIntl/BiliBiliIntl.yaml"
     path: ./ruleset/bilibiliintl.yaml
     interval: 43200
+    proxy: "🚀 节点选择"
   Emby:
     type: http
     behavior: classical
     url: "https://fastly.jsdelivr.net/gh/blackmatrix7/ios_rule_script@master/rule/Clash/Emby/Emby.yaml"
     path: ./ruleset/emby.yaml
     interval: 43200
+    proxy: "🚀 节点选择"
   ChinaMedia:
     type: http
     behavior: classical
     url: "https://fastly.jsdelivr.net/gh/blackmatrix7/ios_rule_script@master/rule/Clash/ChinaMedia/ChinaMedia.yaml"
     path: ./ruleset/chinamedia.yaml
     interval: 43200
+    proxy: "🚀 节点选择"
 
   # ---------- 社交/通讯 ----------
   Telegram:
@@ -401,13 +478,6 @@ rule-providers:
     path: ./ruleset/facebook.yaml
     interval: 43200
     proxy: "🚀 节点选择"
-  Instagram:
-    type: http
-    behavior: classical
-    url: "https://fastly.jsdelivr.net/gh/blackmatrix7/ios_rule_script@master/rule/Clash/Instagram/Instagram.yaml"
-    path: ./ruleset/instagram.yaml
-    interval: 43200
-    proxy: "🚀 节点选择"
   Reddit:
     type: http
     behavior: classical
@@ -420,6 +490,29 @@ rule-providers:
     behavior: classical
     url: "https://fastly.jsdelivr.net/gh/blackmatrix7/ios_rule_script@master/rule/Clash/Whatsapp/Whatsapp.yaml"
     path: ./ruleset/whatsapp.yaml
+    interval: 43200
+    proxy: "🚀 节点选择"
+
+  # ---------- 开发者工具 ----------
+  GitHub:
+    type: http
+    behavior: classical
+    url: "https://fastly.jsdelivr.net/gh/blackmatrix7/ios_rule_script@master/rule/Clash/GitHub/GitHub.yaml"
+    path: ./ruleset/github.yaml
+    interval: 43200
+    proxy: "🚀 节点选择"
+  Docker:
+    type: http
+    behavior: classical
+    url: "https://fastly.jsdelivr.net/gh/blackmatrix7/ios_rule_script@master/rule/Clash/Docker/Docker.yaml"
+    path: ./ruleset/docker.yaml
+    interval: 43200
+    proxy: "🚀 节点选择"
+  Developer:
+    type: http
+    behavior: classical
+    url: "https://fastly.jsdelivr.net/gh/blackmatrix7/ios_rule_script@master/rule/Clash/Developer/Developer.yaml"
+    path: ./ruleset/developer.yaml
     interval: 43200
     proxy: "🚀 节点选择"
 
@@ -438,6 +531,7 @@ rule-providers:
     path: ./ruleset/googlefcm.yaml
     interval: 43200
     proxy: "🚀 节点选择"
+
   # ---- 苹果媒体（需代理）----
   AppleTV:
     type: http
@@ -467,6 +561,13 @@ rule-providers:
     path: ./ruleset/fitnessplus.yaml
     interval: 43200
     proxy: "🚀 节点选择"
+  iCloudPrivateRelay:
+    type: http
+    behavior: classical
+    url: "https://fastly.jsdelivr.net/gh/blackmatrix7/ios_rule_script@master/rule/Clash/iCloudPrivateRelay/iCloudPrivateRelay.yaml"
+    path: ./ruleset/icloudprivaterelay.yaml
+    interval: 43200
+    proxy: "🚀 节点选择"
   AppleProxy:
     type: http
     behavior: classical
@@ -482,36 +583,28 @@ rule-providers:
     url: "https://fastly.jsdelivr.net/gh/blackmatrix7/ios_rule_script@master/rule/Clash/iCloud/iCloud.yaml"
     path: ./ruleset/icloud.yaml
     interval: 43200
+    proxy: "🚀 节点选择"
   AppStore:
     type: http
     behavior: classical
     url: "https://fastly.jsdelivr.net/gh/blackmatrix7/ios_rule_script@master/rule/Clash/AppStore/AppStore.yaml"
     path: ./ruleset/appstore.yaml
     interval: 43200
-  AppleMail:
-    type: http
-    behavior: classical
-    url: "https://fastly.jsdelivr.net/gh/blackmatrix7/ios_rule_script@master/rule/Clash/AppleMail/AppleMail.yaml"
-    path: ./ruleset/applemail.yaml
-    interval: 43200
+    proxy: "🚀 节点选择"
   Siri:
     type: http
     behavior: classical
     url: "https://fastly.jsdelivr.net/gh/blackmatrix7/ios_rule_script@master/rule/Clash/Siri/Siri.yaml"
     path: ./ruleset/siri.yaml
     interval: 43200
+    proxy: "🚀 节点选择"
   TestFlight:
     type: http
     behavior: classical
     url: "https://fastly.jsdelivr.net/gh/blackmatrix7/ios_rule_script@master/rule/Clash/TestFlight/TestFlight.yaml"
     path: ./ruleset/testflight.yaml
     interval: 43200
-  iCloudPrivateRelay:
-    type: http
-    behavior: classical
-    url: "https://fastly.jsdelivr.net/gh/blackmatrix7/ios_rule_script@master/rule/Clash/iCloudPrivateRelay/iCloudPrivateRelay.yaml"
-    path: ./ruleset/icloudprivaterelay.yaml
-    interval: 43200
+    proxy: "🚀 节点选择"
 
   # ---- 苹果总规则（兜底）----
   Apple:
@@ -520,73 +613,40 @@ rule-providers:
     url: "https://fastly.jsdelivr.net/gh/blackmatrix7/ios_rule_script@master/rule/Clash/Apple/Apple_Classical.yaml"
     path: ./ruleset/apple.yaml
     interval: 43200
+    proxy: "🚀 节点选择"
+
+  # ---- 微软服务 ----
   Microsoft:
     type: http
     behavior: classical
     url: "https://fastly.jsdelivr.net/gh/blackmatrix7/ios_rule_script@master/rule/Clash/Microsoft/Microsoft.yaml"
     path: ./ruleset/microsoft.yaml
     interval: 43200
+    proxy: "🚀 节点选择"
   OneDrive:
     type: http
     behavior: classical
     url: "https://fastly.jsdelivr.net/gh/blackmatrix7/ios_rule_script@master/rule/Clash/OneDrive/OneDrive.yaml"
     path: ./ruleset/onedrive.yaml
     interval: 43200
-
-  # ---------- 开发者工具 ----------
-  GitHub:
-    type: http
-    behavior: classical
-    url: "https://fastly.jsdelivr.net/gh/blackmatrix7/ios_rule_script@master/rule/Clash/GitHub/GitHub.yaml"
-    path: ./ruleset/github.yaml
-    interval: 43200
-    proxy: "🚀 节点选择"
-  Docker:
-    type: http
-    behavior: classical
-    url: "https://fastly.jsdelivr.net/gh/blackmatrix7/ios_rule_script@master/rule/Clash/Docker/Docker.yaml"
-    path: ./ruleset/docker.yaml
-    interval: 43200
-    proxy: "🚀 节点选择"
-  Developer:
-    type: http
-    behavior: classical
-    url: "https://fastly.jsdelivr.net/gh/blackmatrix7/ios_rule_script@master/rule/Clash/Developer/Developer.yaml"
-    path: ./ruleset/developer.yaml
-    interval: 43200
     proxy: "🚀 节点选择"
 
   # ---------- 游戏平台 ----------
+  # Game 规则集已完整包含 Epic / Nintendo / PlayStation，无需重复拉取
   Game:
     type: http
     behavior: classical
     url: "https://fastly.jsdelivr.net/gh/blackmatrix7/ios_rule_script@master/rule/Clash/Game/Game.yaml"
     path: ./ruleset/game.yaml
     interval: 43200
+    proxy: "🚀 节点选择"
   Steam:
     type: http
     behavior: classical
     url: "https://fastly.jsdelivr.net/gh/blackmatrix7/ios_rule_script@master/rule/Clash/Steam/Steam.yaml"
     path: ./ruleset/steam.yaml
     interval: 43200
-  Epic:
-    type: http
-    behavior: classical
-    url: "https://fastly.jsdelivr.net/gh/blackmatrix7/ios_rule_script@master/rule/Clash/Epic/Epic.yaml"
-    path: ./ruleset/epic.yaml
-    interval: 43200
-  Nintendo:
-    type: http
-    behavior: classical
-    url: "https://fastly.jsdelivr.net/gh/blackmatrix7/ios_rule_script@master/rule/Clash/Nintendo/Nintendo.yaml"
-    path: ./ruleset/nintendo.yaml
-    interval: 43200
-  PlayStation:
-    type: http
-    behavior: classical
-    url: "https://fastly.jsdelivr.net/gh/blackmatrix7/ios_rule_script@master/rule/Clash/PlayStation/PlayStation.yaml"
-    path: ./ruleset/playstation.yaml
-    interval: 43200
+    proxy: "🚀 节点选择"
 
   # ---------- 金融服务 ----------
   PayPal:
@@ -614,125 +674,124 @@ rule-providers:
   # ---------- 兜底规则 ----------
   Global:
     type: http
-    behavior: classical
-    url: "https://fastly.jsdelivr.net/gh/blackmatrix7/ios_rule_script@master/rule/Clash/Global/Global_Classical.yaml"
-    path: ./ruleset/global.yaml
+    behavior: domain
+    url: "https://fastly.jsdelivr.net/gh/blackmatrix7/ios_rule_script@master/rule/Clash/Global/Global_Domain.yaml"
+    path: ./ruleset/global_domain.yaml
     interval: 43200
     proxy: "🚀 节点选择"
   ChinaMax:
     type: http
-    behavior: classical
-    url: "https://fastly.jsdelivr.net/gh/blackmatrix7/ios_rule_script@master/rule/Clash/ChinaMax/ChinaMax_Classical.yaml"
-    path: ./ruleset/chinamax.yaml
+    behavior: domain
+    url: "https://fastly.jsdelivr.net/gh/blackmatrix7/ios_rule_script@master/rule/Clash/ChinaMax/ChinaMax_Domain.yaml"
+    path: ./ruleset/chinamax_domain.yaml
     interval: 43200
+    proxy: "🚀 节点选择"
 
 # ================= 路由规则 =================
-# 优先级: 精确匹配 → 功能分流 → 兜底规则
-# 规则间冲突说明:
-#   - AdvertisingLite 已排除 Hijacking/Privacy，不重复
-#   - Google 已排除 YouTube/YouTubeMusic，不冲突
-#   - GlobalMedia 已包含 YouTube/YouTubeMusic，放在各精确流媒体规则之后作为兜底
-#   - Apple 子规则(AppleTV/Music/News等)在 Apple 总规则前匹配，确保精确分流
-#   - ChinaMax 已排除 Microsoft/GitHub/OneDrive/Steam/PayPal/YouTube 等，不冲突
-#   - Global 已排除 AdvertisingLite/China/ChinaMaxNoIP，不冲突
-#   - 精确规则放前面，兜底规则放后面，先匹配到的生效
+# 优先级与防冲突说明:
+#   - 局域网/基础设施规则固定走 DIRECT，其余国内流量统一走 "🎯 全局直连"
+#   - Developer/GitHub/Docker 位于 Apple 之前，避免 Apple 开发者域名被 Apple 总规则直连截走
+#   - AppStore/TestFlight/iCloud 位于 AppleProxy 之前，防止被 AppleProxy 误拦截到代理组
+#   - Game/Steam 位于 Microsoft 之前，确保 Xbox/Bethesda/Minecraft 归属 "🎮 游戏平台"
+#   - GlobalMedia 含 amazonaws.com / cloudfront.net / akamaized.net 等宽泛 CDN 后缀，
+#     因此放在所有精确服务规则之后、Global 之前作为国际流媒体兜底，避免劫持其他服务
 # 防 DNS 污染说明:
-#   - 所有 RULE-SET 均加 no-resolve。这些规则集内含 IP-CIDR，若不加 no-resolve，
-#     mihomo 会在域名规则匹配前用国内 DNS 解析域名；被污染的域名(如 google.com
-#     在校园网/国内 DNS 下返回 0.0.0.0 / ::)会随即命中 GEOIP,lan → DIRECT，
-#     导致本应走代理的流量被直连。加 no-resolve 后 IP 规则只对直接以 IP 访问的连接生效。
+#   - 含 IP/ASN 的 classical 规则集均加 no-resolve，避免域名匹配前触发本地 DNS 解析；
+#     domain 规则集不含 IP 规则，天然不触发 DNS 解析。
+#   - 末尾 GEOIP,CN 不加 no-resolve：未收录域名在此解析一次（并由代理 fallback DNS 防污染），
+#     国内 IP 走直连，其余交由 "🐟 漏网之鱼"。
 rules:
-  # -------- 1. 基础设施（直连）--------
+  # -------- 1. 基础设施（强制直连）--------
   - RULE-SET,Lan,DIRECT,no-resolve
-  - RULE-SET,NTPService,DIRECT,no-resolve
+  - RULE-SET,NTPService,DIRECT
   - RULE-SET,STUN,DIRECT,no-resolve
-  - RULE-SET,Download,DIRECT,no-resolve
+  - RULE-SET,Download,DIRECT
   - RULE-SET,PrivateTracker,DIRECT,no-resolve
   - GEOSITE,private,DIRECT
-  - GEOIP,lan,DIRECT,no-resolve
   - GEOIP,private,DIRECT,no-resolve
 
   # -------- 2. 广告/隐私/劫持（拦截）--------
-  - RULE-SET,AdvertisingLite,🛑 广告拦截,no-resolve
-  - RULE-SET,Privacy,🛑 广告拦截,no-resolve
+  - RULE-SET,AdvertisingLite,🛑 广告拦截
+  - RULE-SET,Privacy,🛑 广告拦截
   - RULE-SET,Hijacking,🛑 广告拦截,no-resolve
   - RULE-SET,BlockHttpDNS,🛑 广告拦截,no-resolve
 
-  # -------- 3. Emby 自建服务（直连）--------
-  - RULE-SET,Emby,DIRECT,no-resolve
+  # -------- 3. Emby 媒体服（可按需切换代理/直连）--------
+  - RULE-SET,Emby,🍿 Emby
 
   # -------- 4. AI 服务（代理）--------
+  # 精确匹配 Microsoft Copilot & GitHub Copilot，避免引入 Bing/MSN/通用云 ASN
+  - DOMAIN,copilot.microsoft.com,🤖 AI 专属
+  - DOMAIN,sydney.bing.com,🤖 AI 专属
+  - DOMAIN,gateway.bingviz.microsoft.net,🤖 AI 专属
+  - DOMAIN,gateway.bingviz.microsoftapp.net,🤖 AI 专属
+  - DOMAIN-SUFFIX,edgeservices.bing.com,🤖 AI 专属
+  - DOMAIN-SUFFIX,githubcopilot.com,🤖 AI 专属
+  - DOMAIN,servd-anthropic-website.b-cdn.net,🤖 AI 专属
   - RULE-SET,OpenAI,🤖 AI 专属,no-resolve
-  - RULE-SET,Claude,🤖 AI 专属,no-resolve
-  - RULE-SET,Gemini,🤖 AI 专属,no-resolve
-  - RULE-SET,Copilot,🤖 AI 专属,no-resolve
-  - RULE-SET,Anthropic,🤖 AI 专属,no-resolve
+  - RULE-SET,Claude,🤖 AI 专属
+  - RULE-SET,Gemini,🤖 AI 专属
 
-  # -------- 5. 流媒体 --------
+  # -------- 5. 精确流媒体 --------
   - RULE-SET,YouTube,📹 YouTube,no-resolve
-  - RULE-SET,YouTubeMusic,📹 YouTube,no-resolve
   - RULE-SET,Netflix,🎬 国际媒体,no-resolve
-  - RULE-SET,Disney,🎬 国际媒体,no-resolve
+  - RULE-SET,Disney,🎬 国际媒体
   - RULE-SET,Spotify,🎬 国际媒体,no-resolve
-  - RULE-SET,TikTok,🎬 国际媒体,no-resolve
-  - RULE-SET,GlobalMedia,🎬 国际媒体,no-resolve
+  - RULE-SET,TikTok,🎬 国际媒体
+  - RULE-SET,BiliBiliIntl,🎬 国际媒体
   - RULE-SET,BiliBili,📺 哔哩哔哩,no-resolve
-  - RULE-SET,BiliBiliIntl,📺 哔哩哔哩,no-resolve
-  - RULE-SET,ChinaMedia,DIRECT,no-resolve
+  - RULE-SET,ChinaMedia,🎯 全局直连,no-resolve
 
   # -------- 6. 社交/通讯 --------
   - RULE-SET,Telegram,✈️ Telegram,no-resolve
-  - RULE-SET,Discord,🚀 节点选择,no-resolve
+  - RULE-SET,Discord,🚀 节点选择
   - RULE-SET,Twitter,🚀 节点选择,no-resolve
   - RULE-SET,Facebook,🚀 节点选择,no-resolve
-  - RULE-SET,Instagram,🚀 节点选择,no-resolve
-  - RULE-SET,Reddit,🚀 节点选择,no-resolve
+  - RULE-SET,Reddit,🚀 节点选择
   - RULE-SET,Whatsapp,🚀 节点选择,no-resolve
 
   # -------- 7. 金融服务 --------
-  - RULE-SET,PayPal,💰 金融服务,no-resolve
-  - RULE-SET,Cryptocurrency,💰 金融服务,no-resolve
-  - RULE-SET,Binance,💰 金融服务,no-resolve
+  - RULE-SET,PayPal,💰 金融服务
+  - RULE-SET,Cryptocurrency,💰 金融服务
+  - RULE-SET,Binance,💰 金融服务
 
-  # -------- 8. 科技服务 --------
+  # -------- 8. 开发者工具 --------
+  - RULE-SET,GitHub,🛠️ 开发者工具
+  - RULE-SET,Docker,🛠️ 开发者工具
+  - RULE-SET,Developer,🛠️ 开发者工具
+
+  # -------- 9. 科技与游戏服务 --------
   - RULE-SET,GoogleFCM,🔍 Google,no-resolve
   - RULE-SET,Google,🔍 Google,no-resolve
-  # ---- 苹果服务（精确分流）----
-  - RULE-SET,AppleTV,🍎 苹果媒体,no-resolve
-  - RULE-SET,AppleMusic,🍎 苹果媒体,no-resolve
-  - RULE-SET,AppleNews,🍎 苹果媒体,no-resolve
-  - RULE-SET,FitnessPlus,🍎 苹果媒体,no-resolve
-  - RULE-SET,AppleProxy,🍎 苹果媒体,no-resolve
-  - RULE-SET,iCloud,🍎 苹果服务,no-resolve
-  - RULE-SET,AppStore,🍎 苹果服务,no-resolve
-  - RULE-SET,AppleMail,🍎 苹果服务,no-resolve
-  - RULE-SET,Siri,🍎 苹果服务,no-resolve
-  - RULE-SET,TestFlight,🍎 苹果服务,no-resolve
-  - RULE-SET,iCloudPrivateRelay,🍎 苹果服务,no-resolve
+  # ---- 苹果服务（精确子规则 → AppleProxy → Apple 总兜底）----
+  - RULE-SET,AppleTV,🍎 苹果媒体
+  - RULE-SET,AppleMusic,🍎 苹果媒体
+  - RULE-SET,AppleNews,🍎 苹果媒体
+  - RULE-SET,FitnessPlus,🍎 苹果媒体
+  - RULE-SET,iCloudPrivateRelay,🍎 苹果媒体
+  - RULE-SET,AppStore,🍎 苹果服务
+  - RULE-SET,TestFlight,🍎 苹果服务
+  - RULE-SET,iCloud,🍎 苹果服务
+  - RULE-SET,Siri,🍎 苹果服务
+  - RULE-SET,AppleProxy,🍎 苹果媒体
   - RULE-SET,Apple,🍎 苹果服务,no-resolve
-  - RULE-SET,OneDrive,Ⓜ️ 微软服务,no-resolve
-  - RULE-SET,Microsoft,Ⓜ️ 微软服务,no-resolve
-
-  # -------- 9. 开发者工具 --------
-  - RULE-SET,GitHub,🛠️ 开发者工具,no-resolve
-  - RULE-SET,Docker,🛠️ 开发者工具,no-resolve
-  - RULE-SET,Developer,🛠️ 开发者工具,no-resolve
-
-  # -------- 10. 游戏平台 --------
-  - RULE-SET,Steam,🎮 游戏平台,no-resolve
-  - RULE-SET,Epic,🎮 游戏平台,no-resolve
-  - RULE-SET,Nintendo,🎮 游戏平台,no-resolve
-  - RULE-SET,PlayStation,🎮 游戏平台,no-resolve
+  # ---- 游戏平台（位于 Microsoft 之前，确保 Xbox/Bethesda 等受游戏策略组控制）----
+  - RULE-SET,Steam,🎮 游戏平台
   - RULE-SET,Game,🎮 游戏平台,no-resolve
+  # ---- 微软服务 ----
+  - RULE-SET,OneDrive,Ⓜ️ 微软服务
+  - RULE-SET,Microsoft,Ⓜ️ 微软服务
+
+  # -------- 10. 国际媒体兜底（含宽泛 CDN 后缀，置于精确服务之后）--------
+  - RULE-SET,GlobalMedia,🎬 国际媒体,no-resolve
 
   # -------- 11. 全球代理兜底 --------
-  - RULE-SET,Global,🚀 节点选择,no-resolve
+  - RULE-SET,Global,🚀 节点选择
 
   # -------- 12. 国内直连兜底 --------
-  - RULE-SET,ChinaMax,🎯 全局直连,no-resolve
+  - RULE-SET,ChinaMax,🎯 全局直连
   - GEOSITE,cn,🎯 全局直连
-  # 末尾不加 no-resolve：未收录的域名在此解析一次，国内 IP 直连；
-  # 污染返回的 0.0.0.0 / 境外 IP 不会命中 CN，前面也已无 IP 规则可误中
+  # 末尾不加 no-resolve：未收录域名在此解析（并经代理 fallback DNS 防污染），国内 IP 直连
   - GEOIP,CN,🎯 全局直连
 
   # -------- 13. 最终兜底 --------
